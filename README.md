@@ -35,10 +35,31 @@ A refused request takes nothing. A cost larger than the capacity returns
 Tokens are counted in thousandths internally, so slow refill rates stay
 exact without floats, and a clock that goes backwards earns nothing.
 
+### One shared bucket in a process
+
+`RateLimiter.Server` is a GenServer that owns one bucket, so many callers
+can share it without overdrawing it. It reads the time from a `:clock`
+function (by default `System.monotonic_time(:millisecond)`); tests pass a
+fake clock instead of sleeping.
+
+```elixir
+alias RateLimiter.Server
+
+{:ok, server} = Server.start_link(capacity: 2, refill_rate: 1)
+
+Server.take(server)      #=> :ok
+Server.take(server)      #=> :ok
+Server.take(server)      #=> {:error, 1000}   # retry in 1 s
+Server.take(server, 5)   #=> {:error, :exceeds_capacity}
+Server.tokens(server)    #=> 0
+```
+
+Pass `name: :api` to register it, then call `Server.take(:api)`.
+
 ## Roadmap
 
 - [x] Scaffold + pure token-bucket logic
-- [ ] GenServer wrapper
+- [x] GenServer wrapper
 - [ ] Per-client processes with Registry and DynamicSupervisor
 - [ ] Idle-process cleanup
 - [ ] Property tests + benchmark + polish
