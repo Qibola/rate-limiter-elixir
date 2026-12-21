@@ -56,10 +56,34 @@ Server.tokens(server)    #=> 0
 
 Pass `name: :api` to register it, then call `Server.take(:api)`.
 
+### One process per client
+
+`RateLimiter.Limiter` gives every client its own bucket. It is a small
+supervisor holding a `Registry` (client id to process) and a
+`DynamicSupervisor` that starts a `RateLimiter.Server` the first time a
+client makes a request.
+
+```elixir
+alias RateLimiter.Limiter
+
+{:ok, _} = Limiter.start_link(name: :api, capacity: 2, refill_rate: 1)
+
+Limiter.take(:api, "alice")   #=> :ok
+Limiter.take(:api, "alice")   #=> :ok
+Limiter.take(:api, "alice")   #=> {:error, 1000}
+Limiter.take(:api, "bob")     #=> :ok   # a separate bucket
+Limiter.client_count(:api)    #=> 2
+Limiter.tokens(:api, "carol") #=> 2     # no process started just to ask
+```
+
+Any term can be a client id, such as `{:ip, {127, 0, 0, 1}}`. Client
+processes are `:temporary`: if one crashes, the client's next request
+starts a fresh one. The `:clock` option is passed to every client's server.
+
 ## Roadmap
 
 - [x] Scaffold + pure token-bucket logic
 - [x] GenServer wrapper
-- [ ] Per-client processes with Registry and DynamicSupervisor
+- [x] Per-client processes with Registry and DynamicSupervisor
 - [ ] Idle-process cleanup
 - [ ] Property tests + benchmark + polish
