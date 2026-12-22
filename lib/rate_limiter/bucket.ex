@@ -99,6 +99,24 @@ defmodule RateLimiter.Bucket do
   end
 
   @doc """
+  Returns true if the bucket is back to its full capacity at time `now`.
+
+  A full bucket behaves exactly like a brand new one, so a process that
+  holds only a full bucket can be stopped without losing anything.
+
+      iex> bucket = RateLimiter.Bucket.new(2, 1, 0)
+      iex> {:ok, bucket} = RateLimiter.Bucket.take(bucket, 0)
+      iex> RateLimiter.Bucket.full?(bucket, 999)
+      false
+      iex> RateLimiter.Bucket.full?(bucket, 1_000)
+      true
+  """
+  @spec full?(t(), integer()) :: boolean()
+  def full?(%__MODULE__{} = bucket, now) do
+    refill(bucket, now).millitokens == bucket.capacity * @scale
+  end
+
+  @doc """
   Brings the bucket up to time `now`, adding the tokens earned since it
   was last updated, up to its capacity.
 

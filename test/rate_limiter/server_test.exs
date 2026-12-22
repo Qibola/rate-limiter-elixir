@@ -51,6 +51,20 @@ defmodule RateLimiter.ServerTest do
     assert Enum.count(results, &(&1 == :ok)) == 10
   end
 
+  test "stops itself only once its bucket is full again" do
+    {server, clock} = start_server(capacity: 2, refill_rate: 1)
+    ref = Process.monitor(server)
+
+    assert Server.take(server) == :ok
+    assert Server.stop_if_full(server) == :kept
+    advance(clock, 999)
+    assert Server.stop_if_full(server) == :kept
+
+    advance(clock, 1)
+    assert Server.stop_if_full(server) == :stopped
+    assert_receive {:DOWN, ^ref, :process, ^server, :normal}
+  end
+
   test "can be registered under a name" do
     {_clock, read} = fake_clock()
     start_supervised!({Server, capacity: 1, refill_rate: 1, clock: read, name: :named_bucket})

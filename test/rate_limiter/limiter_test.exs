@@ -87,6 +87,70 @@ defmodule RateLimiter.LimiterTest do
     assert new_pid != pid
   end
 
+  describe "idle-process cleanup" do
+    test "sweep stops only the clients whose bucket is full", ctx do
+      limiter = start_limiter(ctx, capacity: 2, refill_rate: 1, cleanup_interval: :infinity)
+
+      Limiter.take(limiter, "idle")
+      Limiter.take(limiter, "busy", 2)
+      advance(ctx.clock, 1_000)
+
+      assert Limiter.sweep(limiter) == 1
+      assert Limiter.lookup(limiter, "idle") == :error
+      assert {:ok, _pid} = Limiter.lookup(limiter, "busy")
+      assert Limiter.client_count(limiter) == 1
+    end
+
+    test "a swept client starts fresh with a full bucket", ctx do
+      limiter = start_limiter(ctx, capacity: 2, refill_rate: 1, cleanup_interval: :infinity)
+
+      assert Limiter.take(limiter, "hal", 2) == :ok
+      advance(ctx.clock, 2_000)
+      assert Limiter.sweep(limiter) == 1
+
+      assert Limiter.take(limiter, "hal", 2) == :ok
+      assert Limiter.take(limiter, "hal") == {:error, 1000}
+      assert Limiter.client_count(limiter) == 1
+    end
+
+    test "requests racing a sweep are never lost or overdrawn", ctx do
+      limiter = start_limiter(ctx, capacity: 5, refill_rate: 1, cleanup_interval: :infinity)
+
+      for round <- 1..20 do
+        client = {:racer, round}
+        Limiter.take(limiter, client)
+        advance(ctx.clock, 1_000)
+
+        takes = Task.async(fn -> for _ <- 1..10, do: Limiter.take(limiter, client) end)
+        Limiter.sweep(limiter)
+        results = Task.await(takes)
+
+        # A request either reaches the old full bucket or a fresh one; the
+        # sweep may reset to full only a bucket that was already full.
+        assert Enum.count(results, &(&1 == :ok)) in 5..10
+      end
+    end
+
+    test "the sweeper process sweeps on its own", ctx do
+      limiter = start_limiter(ctx, capacity: 1, refill_rate: 1, cleanup_interval: 60_000)
+
+      Limiter.take(limiter, "ivy")
+      advance(ctx.clock, 1_000)
+
+      # Trigger the sweep now instead of waiting a minute, then wait for it.
+      sweeper = Process.whereis(:"#{limiter}.Sweeper")
+      send(sweeper, :sweep)
+      :sys.get_state(sweeper)
+
+      assert Limiter.lookup(limiter, "ivy") == :error
+    end
+
+    test "cleanup_interval: :infinity starts no sweeper", ctx do
+      limiter = start_limiter(ctx, capacity: 1, refill_rate: 1, cleanup_interval: :infinity)
+      assert Process.whereis(:"#{limiter}.Sweeper") == nil
+    end
+  end
+
   test "rejects an invalid bucket at start-up", ctx do
     Process.flag(:trap_exit, true)
     assert {:error, _} = Limiter.start_link(name: ctx.name, capacity: 0, refill_rate: 1)

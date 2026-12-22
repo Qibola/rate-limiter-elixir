@@ -80,10 +80,31 @@ Any term can be a client id, such as `{:ip, {127, 0, 0, 1}}`. Client
 processes are `:temporary`: if one crashes, the client's next request
 starts a fresh one. The `:clock` option is passed to every client's server.
 
+### Idle-process cleanup
+
+A client whose bucket has refilled to capacity holds nothing a fresh
+process wouldn't, so the limiter stops it. Every `:cleanup_interval`
+milliseconds (default `60_000`) a `RateLimiter.Sweeper` calls
+`Limiter.sweep/1`, which asks each client's process to stop if its bucket
+is full. The process checks and stops in one step, so a request arriving
+mid-sweep is never lost; at worst it starts a new process.
+
+```elixir
+{:ok, _} = Limiter.start_link(name: :api, capacity: 2, refill_rate: 1)
+
+Limiter.take(:api, "alice")   #=> :ok
+# ...a second later alice's bucket is full again...
+Limiter.sweep(:api)           #=> 1   # processes stopped
+Limiter.client_count(:api)    #=> 0
+```
+
+Pass `cleanup_interval: :infinity` to turn the sweeps off. Tests call
+`sweep/1` directly with a fake clock, so none of them sleep.
+
 ## Roadmap
 
 - [x] Scaffold + pure token-bucket logic
 - [x] GenServer wrapper
 - [x] Per-client processes with Registry and DynamicSupervisor
-- [ ] Idle-process cleanup
+- [x] Idle-process cleanup
 - [ ] Property tests + benchmark + polish

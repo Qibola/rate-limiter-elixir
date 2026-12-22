@@ -48,6 +48,16 @@ defmodule RateLimiter.Server do
   @spec tokens(GenServer.server()) :: non_neg_integer()
   def tokens(server), do: GenServer.call(server, :tokens)
 
+  @doc """
+  Stops the server if its bucket is full, since a full bucket holds no
+  state worth keeping.
+
+  Returns `:stopped` or `:kept`. The server checks and stops in one step,
+  so a request can't slip in between the check and the stop.
+  """
+  @spec stop_if_full(GenServer.server()) :: :stopped | :kept
+  def stop_if_full(server), do: GenServer.call(server, :stop_if_full)
+
   @impl true
   def init(opts) do
     capacity = Keyword.fetch!(opts, :capacity)
@@ -66,6 +76,14 @@ defmodule RateLimiter.Server do
 
   def handle_call(:tokens, _from, %{bucket: bucket, clock: clock} = state) do
     {:reply, Bucket.tokens(bucket, clock.()), state}
+  end
+
+  def handle_call(:stop_if_full, _from, %{bucket: bucket, clock: clock} = state) do
+    if Bucket.full?(bucket, clock.()) do
+      {:stop, :normal, :stopped, state}
+    else
+      {:reply, :kept, state}
+    end
   end
 
   defp default_clock, do: System.monotonic_time(:millisecond)

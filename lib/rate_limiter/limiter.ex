@@ -18,11 +18,24 @@ defmodule RateLimiter.Limiter do
     * `:refill_rate` (required) - tokens each client regains per second
     * `:clock` - a zero-arity function returning milliseconds, passed to
       every client's server; defaults to the monotonic clock
+    * `:cleanup_interval` - milliseconds between sweeps that stop idle
+      clients' processes (see `sweep/1`); defaults to `60_000`, and
+      `:infinity` turns the sweeps off
+
+  ## Idle clients
+
+  A client whose bucket has refilled to capacity is idle: its process
+  holds nothing a fresh one wouldn't. `sweep/1` stops those processes, and
+  the limiter runs it every `:cleanup_interval` milliseconds, so memory
+  follows the clients that are active now, not every client ever seen.
+  A swept client's next request simply starts a new process.
   """
 
   use Supervisor
 
-  alias RateLimiter.{Bucket, Server}
+  alias RateLimiter.{Bucket, Server, Sweeper}
+
+  @default_cleanup_interval 60_000
 
   @doc """
   Starts a limiter. See the module docs for options.
@@ -46,14 +59,16 @@ defmodule RateLimiter.Limiter do
     take(limiter, client, cost, 1)
   end
 
-  # A client's process can die between the lookup and the call. Retry once,
-  # which starts a fresh process, rather than crash the caller.
+  # A client's process can die, or be swept, between the lookup and the
+  # call. Retry once, which starts a fresh process, rather than crash the
+  # caller.
   defp take(limiter, client, cost, retries) do
     limiter
     |> ensure_started(client)
     |> Server.take(cost)
   catch
-    :exit, {:noproc, _} when retries > 0 -> take(limiter, client, cost, retries - 1)
+    :exit, {reason, _} when reason in [:noproc, :normal] and retries > 0 ->
+      take(limiter, client, cost, retries - 1)
   end
 
   @doc """
@@ -86,7 +101,29 @@ defmodule RateLimiter.Limiter do
   Returns how many clients currently have a process.
   """
   @spec client_count(atom()) :: non_neg_integer()
-  def client_count(limiter), do: Registry.count(registry(limiter))
+  def client_count(limiter) do
+    limiter
+    |> registry()
+    |> Registry.select([{{:_, :"$1", :_}, [], [:"$1"]}])
+    |> Enum.count(&Process.alive?/1)
+  end
+
+  @doc """
+  Stops the process of every client whose bucket is full again, and
+  returns how many it stopped.
+
+  Each process checks its own bucket and stops in one step, so a request
+  arriving at the same moment is never lost: at worst it starts a fresh
+  process. The limiter calls this every `:cleanup_interval` milliseconds;
+  call it directly to sweep now.
+  """
+  @spec sweep(atom()) :: non_neg_integer()
+  def sweep(limiter) do
+    limiter
+    |> supervisor()
+    |> DynamicSupervisor.which_children()
+    |> Enum.count(fn {_id, pid, _type, _modules} -> stop_if_full(pid) == :stopped end)
+  end
 
   @impl true
   def init(opts) do
@@ -99,12 +136,40 @@ defmodule RateLimiter.Limiter do
 
     bucket_opts = [capacity: capacity, refill_rate: refill_rate] ++ Keyword.take(opts, [:clock])
 
-    children = [
-      {Registry, keys: :unique, name: registry(name), meta: [bucket_opts: bucket_opts]},
-      {DynamicSupervisor, name: supervisor(name), strategy: :one_for_one}
-    ]
+    children =
+      [
+        {Registry, keys: :unique, name: registry(name), meta: [bucket_opts: bucket_opts]},
+        {DynamicSupervisor, name: supervisor(name), strategy: :one_for_one}
+      ] ++ sweeper(name, Keyword.get(opts, :cleanup_interval, @default_cleanup_interval))
 
     Supervisor.init(children, strategy: :rest_for_one)
+  end
+
+  defp sweeper(_name, :infinity), do: []
+
+  defp sweeper(name, interval) when is_integer(interval) and interval > 0,
+    do: [{Sweeper, limiter: name, interval: interval}]
+
+  # Waits for a stopped process to be gone, so a sweep is finished when it
+  # returns. A process that died on its own counts as not stopped.
+  defp stop_if_full(pid) do
+    ref = Process.monitor(pid)
+
+    try do
+      case Server.stop_if_full(pid) do
+        :stopped ->
+          receive do
+            {:DOWN, ^ref, :process, ^pid, _reason} -> :stopped
+          end
+
+        :kept ->
+          :kept
+      end
+    catch
+      :exit, _reason -> :gone
+    after
+      Process.demonitor(ref, [:flush])
+    end
   end
 
   defp ensure_started(limiter, client) do
