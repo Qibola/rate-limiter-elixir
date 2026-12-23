@@ -6,9 +6,10 @@ tests with StreamData.
 
 ## Usage
 
-The project has no dependencies yet. From the repo root:
+StreamData is the only dependency, and only for tests. From the repo root:
 
 ```
+mix deps.get
 mix test
 ```
 
@@ -101,10 +102,46 @@ Limiter.client_count(:api)    #=> 0
 Pass `cleanup_interval: :infinity` to turn the sweeps off. Tests call
 `sweep/1` directly with a fake clock, so none of them sleep.
 
+### Property tests
+
+`test/rate_limiter/bucket_property_test.exs` uses StreamData to run the
+bucket through random request sequences (random capacity, refill rate,
+start time, waits and costs) and checks what must always hold:
+
+  * tokens stay between zero and capacity
+  * over any run, the tokens granted never exceed the capacity plus what
+    refilled in that time, which is the guarantee a rate limiter exists for
+  * a refused request takes nothing
+  * `retry_after` is exact: one millisecond earlier still fails, then it
+    succeeds
+  * a clock that goes backwards earns nothing
+  * a cost above capacity is always refused
+
+Because the bucket takes time as an argument, these run hundreds of
+sequences in a fraction of a second with no sleeping.
+
+## Benchmark
+
+```
+mix run bench/limiter_bench.exs
+```
+
+It has no dependencies; it times calls with `:timer.tc`. One run on an
+Apple Silicon Mac gave roughly:
+
+```
+Bucket.take/3 (pure)                          22701476 ops/s  44.0 ns/op
+Limiter.take/2, one client                      555619 ops/s  1799.8 ns/op
+Limiter.take/2, 1000 clients concurrently       648506 ops/s  1542.0 ns/op
+```
+
+The pure bucket is cheap; nearly all the cost of `Limiter.take/2` is the
+registry lookup and the `GenServer.call` round trip to the client process.
+
 ## Roadmap
 
 - [x] Scaffold + pure token-bucket logic
 - [x] GenServer wrapper
 - [x] Per-client processes with Registry and DynamicSupervisor
 - [x] Idle-process cleanup
-- [ ] Property tests + benchmark + polish
+- [x] Property tests + benchmark + polish
